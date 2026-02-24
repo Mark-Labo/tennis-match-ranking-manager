@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>テニス - 固定ローテーション＋ランキング（スコア入力で自動集計）</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Hiragino Kaku Gothic ProN", "Segoe UI", Roboto, "Noto Sans JP", sans-serif; margin:18px; }
+  label, select, button { margin-right:8px; }
+  .note { font-size:0.9em; color:#555; margin-top:6px; }
+  table { border-collapse: collapse; width:100%; margin-top:12px; }
+  th, td { border:1px solid #ddd; padding:6px; text-align:center; }
+  th { background:#f6f6f6; }
+  .score-input { width:56px; }
+  .grid { display:flex; gap:18px; align-items:center; }
+  #ranking { margin-top:16px; }
+</style>
+</head>
+<body>
+<h2>テニス：固定ローテーション（4〜16人）＋ランキング</h2>
+
+<div class="grid">
+  <div>
+    <label>人数:
+      <select id="playerCount"></select>
+    </label>
+
+    <label>コート数:
+      <select id="courtCount">
+        <option value="1">1面</option>
+        <option value="2">2面</option>
+      </select>
+    </label>
+
+    <label>ラウンド数:
+      <select id="roundCount">
+        <option value="10">10</option>
+        <option value="8">8</option>
+        <option value="6">6</option>
+        <option value="5">5</option>
+      </select>
+    </label>
+
+    <button id="generateBtn">生成（固定）</button>
+    <button id="exportCsv">CSV出力</button>
+    <div class="note">注: 7人以下は自動的に1面固定。最初のラウンドは P1&P2 vs P3&P4（8人以上は P5&P6 vs P7&P8） を初期配置として採用します。</div>
+  </div>
+
+  <div id="summaryBox">
+    <strong>ランキング（平均ゲーム数順）</strong>
+    <div id="ranking" aria-live="polite"></div>
+  </div>
+</div>
+
+<div id="output"></div>
+
+<script>
+/* UI初期化 */
+const pc = document.getElementById('playerCount');
+for (let i = 4; i <= 16; i++){
+  const o = document.createElement('option');
+  o.value = i; o.textContent = i + '人';
+  pc.appendChild(o);
+}
+pc.value = 8;
+
+const courtSelect = document.getElementById('courtCount');
+function updateCourtAvailability(){
+  const n = parseInt(pc.value,10);
+  if (n <= 7) {
+    courtSelect.value = '1';
+    courtSelect.querySelector('option[value="2"]').disabled = true;
+  } else {
+    courtSelect.querySelector('option[value="2"]').disabled = false;
+  }
+}
+pc.addEventListener('change', updateCourtAvailability);
+updateCourtAvailability();
+
+/* 決定的ロジックのヘルパー */
+function pairKey(a,b){ return a < b ? a + '|' + b : b + '|' + a; }
+
+/* 生成ロジック（前回と同等、但し入力欄にデータ属性を付与） */
+function generateSchedule(N, courts, rounds) {
+  const players = [];
+  for (let i = 1; i <= N; i++){
+    players.push({ id: 'P' + i, restStreak: 0, playCount: 0, lastPartner: null });
+  }
+  const pairCounts = new Map();
+  const schedule = [];
+  const needPerRound = Math.min(N, courts * 4);
+
+  for (let r = 1; r <= rounds; r++) {
+    let selectedIds = [];
+    if (r === 1) {
+      // 初期固定：先頭から needPerRound 人を取る（順序により P1&P2 vs P3&P4）
+      for (let i = 1; i <= N && selectedIds.length < needPerRound; i++) selectedIds.push('P' + i);
+    } else {
+      // 出場者選定：restStreak desc, playCount asc, id asc
+      const sorted = players.slice().sort((a,b) => {
+        if (b.restStreak !== a.restStreak) return b.restStreak - a.restStreak;
+        if (a.playCount !== b.playCount) return a.playCount - b.playCount;
+        const ai = parseInt(a.id.slice(1)), bi = parseInt(b.id.slice(1));
+        return ai - bi;
+      });
+      selectedIds = sorted.slice(0, needPerRound).map(p => p.id);
+    }
+
+    // ペア編成：貪欲に pairCounts を最小化、直前パートナーに強ペナルティ
+    const remaining = selectedIds.slice();
+    const teams = [];
+    while (remaining.length >= 2) {
+      const a = remaining.shift();
+      let bestIdx = 0, bestScore = Infinity, bestBi = null;
+      for (let i = 0; i < remaining.length; i++) {
+        const b = remaining[i];
+        const key = pairKey(a, b);
+        const total = pairCounts.get(key) || 0;
+        const pa = players.find(p => p.id === a);
+        let score = total * 10;
+        if (pa && pa.lastPartner === b) score += 100;
+        const bi = parseInt(b.slice(1));
+        if (score < bestScore || (score === bestScore && bi < (bestBi || 999))) {
+          bestScore = score; bestIdx = i; bestBi = bi;
+        }
+      }
+      const partner = remaining.splice(bestIdx, 1)[0];
+      teams.push([a, partner]);
+    }
+
+    // マッチ割当
+    const matches = [];
+    for (let c = 0; c < courts; c++) {
+      const t1 = teams[c * 2];
+      const t2 = teams[c * 2 + 1] || null;
+      if (!t1) break;
+      matches.push({ court: c + 1, teamA: t1, teamB: t2 });
+    }
+    schedule.push({ round: r, matches: matches });
+
+    // 更新
+    const playedSet = new Set();
+    teams.forEach(t => {
+      playedSet.add(t[0]); playedSet.add(t[1]);
+      const key = pairKey(t[0], t[1]);
+      pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+      const pA = players.find(p => p.id === t[0]);
+      const pB = players.find(p => p.id === t[1]);
+      if (pA) pA.lastPartner = t[1];
+      if (pB) pB.lastPartner = t[0];
+    });
+    players.forEach(p => {
+      if (playedSet.has(p.id)) {
+        p.restStreak = 0;
+        p.playCount += 1;
+      } else {
+        p.restStreak += 1;
+      }
+    });
+  }
+  return { players, schedule };
+}
+
+/* 表示（score inputs に data- 属性を付与） */
+function render(result) {
+  const out = document.getElementById('output');
+  out.innerHTML = '';
+  // Store schedule to DOM dataset for CSV export
+  out.dataset.rounds = JSON.stringify(result.schedule);
+
+  result.schedule.forEach(r => {
+    const h = document.createElement('h3');
+    h.textContent = '第' + r.round + '試合';
+    out.appendChild(h);
+
+    const table = document.createElement('table');
+    const header = document.createElement('tr');
+    header.innerHTML = '<th>コート</th><th>チームA</th><th>スコア</th><th>チームB</th>';
+    table.appendChild(header);
+
+    r.matches.forEach(m => {
+      const tA = m.teamA ? (m.teamA[0] + ' & ' + m.teamA[1]) : '(なし)';
+      const tB = m.teamB ? (m.teamB[0] + ' & ' + m.teamB[1]) : '(なし)';
+      const tr = document.createElement('tr');
+
+      // input fields: data-round, data-court, data-side
+      const inputA = `<input class="score-input" type="number" min="0" data-round="${r.round}" data-court="${m.court}" data-side="A" />`;
+      const inputB = `<input class="score-input" type="number" min="0" data-round="${r.round}" data-court="${m.court}" data-side="B" />`;
+
+      tr.innerHTML = `<td>コート${m.court}</td>
+                      <td>${tA}</td>
+                      <td>${inputA} - ${inputB}</td>
+                      <td>${tB}</td>`;
+      table.appendChild(tr);
+    });
+
+    out.appendChild(table);
+  });
+
+  // 初期でランキングを表示（まだスコア入力がないので0）
+  updateStats(result.players, result.schedule);
+}
+
+/* 集計＆ランキング更新関数 */
+function updateStats(playersList, schedule) {
+  // stats 初期化
+  const stats = {};
+  playersList.forEach(p => {
+    stats[p.id] = { id: p.id, totalGames: 0, matches: 0, avg: 0 };
+  });
+
+  // 各マッチをチェックして得点を加算（両チームのスコアが数値で入力されている場合のみカウント）
+  schedule.forEach(r => {
+    r.matches.forEach(m => {
+      // find inputs
+      const selA = `input[data-round="${r.round}"][data-court="${m.court}"][data-side="A"]`;
+      const selB = `input[data-round="${r.round}"][data-court="${m.court}"][data-side="B"]`;
+      const inA = document.querySelector(selA);
+      const inB = document.querySelector(selB);
+      if (!inA || !inB) return;
+      const vA = inA.value.trim();
+      const vB = inB.value.trim();
+      if (vA === '' || vB === '') return; // 両方入力されていることが必須
+      const scoreA = parseInt(vA, 10);
+      const scoreB = parseInt(vB, 10);
+      if (Number.isNaN(scoreA) || Number.isNaN(scoreB)) return;
+
+      // add to each player in team
+      if (m.teamA) {
+        m.teamA.forEach(pid => {
+          stats[pid].totalGames += scoreA;
+          stats[pid].matches += 1;
+        });
+      }
+      if (m.teamB) {
+        m.teamB.forEach(pid => {
+          stats[pid].totalGames += scoreB;
+          stats[pid].matches += 1;
+        });
+      }
+    });
+  });
+
+  // 平均算出
+  Object.values(stats).forEach(s => {
+    s.avg = s.matches > 0 ? s.totalGames / s.matches : 0;
+  });
+
+  // ソート：平均降順 → 合計得点降順 → 試合数昇順 → id昇順
+  const sorted = Object.values(stats).sort((a,b) => {
+    if (b.avg !== a.avg) return b.avg - a.avg;
+    if (b.totalGames !== a.totalGames) return b.totalGames - a.totalGames;
+    if (a.matches !== b.matches) return a.matches - b.matches;
+    // id numeric
+    return parseInt(a.id.slice(1)) - parseInt(b.id.slice(1));
+  });
+
+  // 表示
+  const rankDiv = document.getElementById('ranking');
+  rankDiv.innerHTML = '';
+  const tbl = document.createElement('table');
+  tbl.innerHTML = `<tr><th>順位</th><th>プレイヤー</th><th>合計ゲーム数</th><th>試合数</th><th>平均ゲーム数</th></tr>`;
+  sorted.forEach((s, idx) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${idx+1}</td>
+                    <td>${s.id}</td>
+                    <td>${s.totalGames}</td>
+                    <td>${s.matches}</td>
+                    <td>${(s.avg).toFixed(2)}</td>`;
+    tbl.appendChild(tr);
+  });
+  rankDiv.appendChild(tbl);
+}
+
+/* イベント：生成とスコア入力の監視 */
+let lastRendered = null;
+
+document.getElementById('generateBtn').addEventListener('click', () => {
+  const N = parseInt(document.getElementById('playerCount').value,10);
+  const courts = parseInt(document.getElementById('courtCount').value,10);
+  const rounds = parseInt(document.getElementById('roundCount').value,10);
+  const effectiveCourts = (N <= 7 ? 1 : courts);
+  const res = generateSchedule(N, effectiveCourts, rounds);
+  lastRendered = res;
+  render(res);
+});
+
+// スコア入力が変わったらランキング更新（イベントデリゲーション）
+document.getElementById('output').addEventListener('input', (ev) => {
+  if (!lastRendered) return;
+  if (ev.target && ev.target.classList && ev.target.classList.contains('score-input')) {
+    updateStats(lastRendered.players, lastRendered.schedule);
+  }
+});
+
+/* CSV 出力（スコア入力が入っていればそれも含める） */
+function scheduleToCSV(currentResult) {
+  const rows = [];
+  currentResult.schedule.forEach(r => {
+    rows.push([`Round ${r.round}`]);
+    rows.push(['Court', 'TeamA', 'ScoreA', 'ScoreB', 'TeamB']);
+    r.matches.forEach(m => {
+      // read current inputs if any
+      const inA = document.querySelector(`input[data-round="${r.round}"][data-court="${m.court}"][data-side="A"]`);
+      const inB = document.querySelector(`input[data-round="${r.round}"][data-court="${m.court}"][data-side="B"]`);
+      const aScore = inA && inA.value !== '' ? inA.value : '';
+      const bScore = inB && inB.value !== '' ? inB.value : '';
+      const a = m.teamA ? m.teamA.join(' & ') : '';
+      const b = m.teamB ? m.teamB.join(' & ') : '';
+      rows.push([`Court ${m.court}`, a, aScore, bScore, b]);
+    });
+    rows.push([]);
+  });
+
+  // players summary
+  rows.push(['Player','PlayCount','RestStreak']); // use lastRendered players' stats
+  currentResult.players.forEach(p => rows.push([p.id, p.playCount, p.restStreak]));
+
+  return rows.map(r => r.map(cell => `"${String(cell).replace(/"/g,'""')}"`).join(',')).join('\r\n');
+}
+
+document.getElementById('exportCsv').addEventListener('click', () => {
+  if (!lastRendered) {
+    alert('まず生成してください');
+    return;
+  }
+  const csv = scheduleToCSV(lastRendered);
+  const blob = new Blob([csv], {type:'text/csv'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  const N = parseInt(document.getElementById('playerCount').value,10);
+  const courts = parseInt(document.getElementById('courtCount').value,10);
+  const rounds = parseInt(document.getElementById('roundCount').value,10);
+  const effectiveCourts = (N <= 7 ? 1 : courts);
+  a.download = `tennis_schedule_${N}p_${effectiveCourts}c_${rounds}r.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
+
+/* 初期生成 */
+document.getElementById('generateBtn').click();
+</script>
+</body>
+</html>
